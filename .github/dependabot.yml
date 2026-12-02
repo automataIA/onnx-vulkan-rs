@@ -5,9 +5,9 @@ updates:
     schedule:
       interval: monthly
     ignore:
-      # bindgen 0.73.2 fails to compile when syn 3 and prettyplease's syn 2 types differ.
+      # bindgen 0.73.x (checked 0.73.1 and 0.73.2) fails to compile when syn 3 and prettyplease's syn 2 types differ.
       - dependency-name: bindgen
-        versions: ["= 0.73.2"]
+        versions: [">= 0.73, < 0.74"]
     groups:
       cargo:
         patterns: ["*"]

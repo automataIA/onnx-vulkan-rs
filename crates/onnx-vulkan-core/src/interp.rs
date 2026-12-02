@@ -4451,8 +4451,7 @@ fn conv_integer_with(env: &mut Env, node: &NodeIr, fused: bool) -> Result<bool> 
     // a matmul W[C_out,C_in] × X[C_in, T] → [C_out, T]. Routed to the shared
     // tiled MatMulInteger kernel, much faster than naive direct conv. Dominates
     // the encoder cost (48 pointwise convs).
-    let pointwise = group == 1
-        && n == 1
+    let pointwise_image = group == 1
         && kh == 1
         && kw == 1
         && sh == 1
@@ -4464,6 +4463,7 @@ fn conv_integer_with(env: &mut Env, node: &NodeIr, fused: bool) -> Result<bool> 
         && pwb == 0
         && pwe == 0
         && (c_in as usize).is_multiple_of(4);
+    let pointwise = n == 1 && pointwise_image;
     // Second fast path: state the convolution as an explicit GEMM and put it on
     // the tensor cores. It costs a materialized im2col matrix — the write the
     // implicit kernels below exist to avoid — and pays for it only because the
@@ -4474,12 +4474,19 @@ fn conv_integer_with(env: &mut Env, node: &NodeIr, fused: bool) -> Result<bool> 
     // never as a fallback.
     let pixels = (h_out * w_out) as usize;
     let kdepth = (g.gsi * kh * kw) as usize;
-    let coop = if group == 1 && n == 1 && total > 0 {
+    let coop_image = if group == 1 && total > 0 {
         mmi_coop_variant(ctx, c_out as usize, pixels)
             .filter(|v| mmi_coop_applies(v, c_out as usize, kdepth, pixels, false))
     } else {
         None
     };
+    // Both fast paths write `[C_out, P]`, which is NCHW only for one image, so
+    // a batch takes them one image at a time (SAM 3's detector at 8 prompts:
+    // 195 ms on the ladder, against 8 × 2.6 ms through the cooperative path).
+    if n > 1 && total > 0 && (pointwise_image || coop_image.is_some()) {
+        return conv_integer_per_image(env, node, fused, n as usize);
+    }
+    let coop = coop_image.filter(|_| n == 1);
     // the epilogue exists only in the cooperative kernel, which the pointwise
     // path reaches with the same A, B and K as the general one
     let epilogue = match (fused, coop) {
@@ -4785,6 +4792,71 @@ fn requantize(
         }),
     );
     Ok(())
+}
+
+/// `ConvInteger[ScaleBias]` on a batch through the one-image fast paths of
+/// `conv_integer_with`. Images are contiguous in both `X` and `Y`, so a region
+/// copy in and out stands in for the buffer views the runtime does not have.
+/// `false` as `conv_integer_with`: a fused node whose first image finds no
+/// cooperative path, with nothing written to its output.
+fn conv_integer_per_image(env: &mut Env, node: &NodeIr, fused: bool, n: usize) -> Result<bool> {
+    let ctx = env.context();
+    let x_name = node.inputs[0].clone();
+    env.ensure_device_dtype(&x_name)?;
+    let x_dtype = env.dtype_of(&x_name)?;
+    let mut image_shape = env.shape_of(&x_name)?;
+    let image = image_shape[1..].iter().product::<i64>() as usize;
+    image_shape[0] = 1;
+    let x_bytes = image * elem_size(x_dtype);
+    let mut out: Option<(GpuBuffer, i32, Vec<i64>)> = None;
+    for i in 0..n {
+        let x_i = format!("{}__image{i}", node.name);
+        let y_i = format!("{}__image{i}_out", node.name);
+        let buf = ctx.create_storage_buffer(device_storage_bytes(x_dtype, image)?)?;
+        let x = env.device(&x_name)?;
+        ctx.stream_copy_range(x.buffer(), (i * x_bytes) as u64, &buf, 0, x_bytes as u64)?;
+        env.set(
+            &x_i,
+            Tensor::Device(DevTensor {
+                dtype: x_dtype,
+                shape: image_shape.clone(),
+                elem_count: image,
+                buf: BufRef::Owned(buf),
+            }),
+        );
+        let mut step = lowered(node, &node.op, &[], &[&y_i]);
+        step.inputs = node.inputs.clone();
+        step.inputs[0] = x_i.clone();
+        let ran = conv_integer_with(env, &step, fused)?;
+        env.release(&x_i);
+        if !ran {
+            return Ok(false);
+        }
+        let y = env.device(&y_i)?;
+        let y_bytes = y.elem_count * elem_size(y.dtype);
+        if out.is_none() {
+            let mut shape = y.shape.clone();
+            shape[0] = n as i64;
+            let buf =
+                ctx.create_storage_buffer(device_storage_bytes(y.dtype, n * y.elem_count)?)?;
+            out = Some((buf, y.dtype, shape));
+        }
+        let (dst, ..) = out.as_ref().expect("allocated above");
+        ctx.stream_copy_range(y.buffer(), 0, dst, (i * y_bytes) as u64, y_bytes as u64)?;
+        env.release(&y_i);
+    }
+    let (buf, dtype, shape) = out.expect("n > 1");
+    let elem_count = shape.iter().product::<i64>() as usize;
+    env.set(
+        &node.outputs[0],
+        Tensor::Device(DevTensor {
+            dtype,
+            shape,
+            elem_count,
+            buf: BufRef::Owned(buf),
+        }),
+    );
+    Ok(true)
 }
 
 /// `QLinearConv`: `ConvInteger` on the same operands, then the epilogue.
@@ -9507,6 +9579,8 @@ struct PaddedAxis {
 struct AddTransposePadPlan {
     /// outer first, at most four
     axes: Vec<PaddedAxis>,
+    /// an unpadded fifth axis outside them, walked by the dispatch's `y`
+    outer: Option<PaddedAxis>,
     shape: Vec<i64>,
     n: u32,
     value: f32,
@@ -9616,6 +9690,19 @@ fn add_transpose_pad_plan(env: &mut Env, node: &NodeIr) -> Result<Option<AddTran
             _ => merged.push(axis),
         }
     }
+    // a batch in front of SAM 3's bias makes a fifth axis; unpadded, it can be
+    // the dispatch's `y`
+    let outer = match merged.first() {
+        Some(o)
+            if merged.len() == 5
+                && o.begin == 0
+                && o.extent == o.interior
+                && o.extent <= env.context().compute_limits().max_workgroup_count[1] =>
+        {
+            Some(merged.remove(0))
+        }
+        _ => None,
+    };
     if merged.len() > 4 {
         return Ok(None);
     }
@@ -9625,6 +9712,7 @@ fn add_transpose_pad_plan(env: &mut Env, node: &NodeIr) -> Result<Option<AddTran
     };
     Ok(Some(AddTransposePadPlan {
         axes: merged,
+        outer,
         shape,
         n,
         value,
@@ -9645,12 +9733,15 @@ fn add_transpose_pad_fused(env: &mut Env, node: &NodeIr, plan: AddTransposePadPl
         sa: 0,
         sb: 0,
     };
+    let outer = plan.outer.unwrap_or(unit);
+    let slice = plan.n / outer.extent;
     let mut axes = vec![unit; 4 - plan.axes.len()];
     axes.extend(plan.axes);
     let mut push = Vec::with_capacity(ADD_TRANSPOSE_PAD_PUSH_BYTES as usize);
-    push.extend_from_slice(&plan.n.to_le_bytes());
+    push.extend_from_slice(&slice.to_le_bytes());
     push.extend_from_slice(&plan.value.to_le_bytes());
-    push.extend_from_slice(&[0; 8]);
+    push.extend_from_slice(&outer.sa.to_le_bytes());
+    push.extend_from_slice(&outer.sb.to_le_bytes());
     let fields: [fn(&PaddedAxis) -> u32; 5] = [
         |axis| axis.extent,
         |axis| axis.begin,
@@ -9664,7 +9755,7 @@ fn add_transpose_pad_fused(env: &mut Env, node: &NodeIr, plan: AddTransposePadPl
         }
     }
     let max_groups = ctx.compute_limits().max_workgroup_count[0];
-    let groups = plan.n.div_ceil(256).min(max_groups);
+    let groups = slice.div_ceil(256).min(max_groups);
     with_pipeline(
         env.cache(),
         "AddTransposePad",
@@ -9680,7 +9771,7 @@ fn add_transpose_pad_fused(env: &mut Env, node: &NodeIr, plan: AddTransposePadPl
                 pipe,
                 &[ta.buffer(), tb.buffer(), &out],
                 &push,
-                [groups, 1, 1],
+                [groups, outer.extent, 1],
             )
         },
     )?;

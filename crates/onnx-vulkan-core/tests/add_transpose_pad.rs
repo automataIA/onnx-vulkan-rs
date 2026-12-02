@@ -199,3 +199,31 @@ fn any_pad_value_and_both_ends_on_unmerged_axes_alike() {
 fn a_pad_on_a_merged_axis_runs_the_original_steps_alike() {
     check(&sam3_bias(vec![0, 0, 0, 1, 0, 0, 0, 0], None), false);
 }
+
+/// The same bias for a batch of three prompts: a fifth axis, walked by the
+/// dispatch's `y`.
+fn batched_bias(b: i64, pads: Vec<i64>) -> Case {
+    Case {
+        a: vec![3, 20, 12, 1, 8],
+        b: vec![b, 20, 1, 12, 8],
+        target: vec![3, 20, 144, 8],
+        perm: vec![0, 3, 1, 2],
+        pads,
+        value: None,
+    }
+}
+
+#[test]
+fn a_batch_in_front_is_written_in_one_pass_alike() {
+    check(&batched_bias(3, vec![0, 0, 1, 0, 0, 0, 0, 0]), true);
+}
+
+#[test]
+fn an_operand_broadcast_over_the_batch_alike() {
+    check(&batched_bias(1, vec![0, 0, 1, 0, 0, 0, 0, 0]), true);
+}
+
+#[test]
+fn a_pad_on_the_batch_runs_the_original_steps_alike() {
+    check(&batched_bias(3, vec![1, 0, 1, 0, 0, 0, 0, 0]), false);
+}

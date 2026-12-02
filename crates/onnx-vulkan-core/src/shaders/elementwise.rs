@@ -327,7 +327,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
 /// the padded output, which is written contiguously. Up to four axes, outer
 /// first, after the host has dropped unit axes and merged neighbours: per axis
 /// the padded `extent`, the `begin` padding, the `interior` length and the
-/// element strides of `a` and `b` along it (0 where they broadcast). Outside
+/// element strides of `a` and `b` along it (0 where they broadcast). One more
+/// unpadded axis outside those, a batch, is the dispatch's `y`: `outer_sa` and
+/// `outer_sb` are its strides and `n` the output elements of one slice. Outside
 /// the interior the output is `value`; inside it is the same single f32
 /// `a + b` as the `BINARY` template, so the bits do not change. Grid-stride,
 /// so any size fits the workgroup limit.
@@ -337,7 +339,7 @@ pub const ADD_TRANSPOSE_PAD: &str = r#"
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
 
 struct Push {
-    n: u32, value: f32, pad0: u32, pad1: u32,
+    n: u32, value: f32, outer_sa: u32, outer_sb: u32,
     extent: vec4<u32>, begin: vec4<u32>, interior: vec4<u32>,
     sa: vec4<u32>, sb: vec4<u32>,
 }
@@ -348,8 +350,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
         @builtin(num_workgroups) groups: vec3<u32>) {
     for (var i = gid.x; i < pc.n; i = i + groups.x * 256u) {
         var rem = i;
-        var off_a = 0u;
-        var off_b = 0u;
+        var off_a = gid.y * pc.outer_sa;
+        var off_b = gid.y * pc.outer_sb;
         var inside = true;
         for (var d = 4u; d > 0u; d = d - 1u) {
             let e = d - 1u;
@@ -361,10 +363,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
             off_a = off_a + k * pc.sa[e];
             off_b = off_b + k * pc.sb[e];
         }
+        let o = gid.y * pc.n + i;
         if (inside) {
-            out[i] = a[off_a] + b[off_b];
+            out[o] = a[off_a] + b[off_b];
         } else {
-            out[i] = pc.value;
+            out[o] = pc.value;
         }
     }
 }

@@ -24,6 +24,8 @@ fn pseudo(n: usize, seed: u64) -> Vec<u8> {
 }
 
 struct Case {
+    /// images in the batch
+    n: usize,
     c_in: usize,
     c_out: usize,
     h: usize,
@@ -59,6 +61,16 @@ impl Case {
         let (ho, wo) = self.out_dims();
         let xz = Self::value(&[x_zp], 0, self.x_signed);
         let wz = Self::value(&[w_zp], 0, self.w_signed);
+        let image = self.c_in * self.h * self.w;
+        let mut out = Vec::with_capacity(self.n * self.c_out * ho * wo);
+        for i in 0..self.n {
+            out.extend(self.expected_image(&x[i * image..], xz, w, wz));
+        }
+        out
+    }
+
+    fn expected_image(&self, x: &[u8], xz: i64, w: &[u8], wz: i64) -> Vec<i64> {
+        let (ho, wo) = self.out_dims();
         let mut out = vec![0i64; self.c_out * ho * wo];
         for o in 0..self.c_out {
             for oh in 0..ho {
@@ -93,7 +105,7 @@ impl Case {
         let context = VkContext::new().expect("Vulkan context");
         let x_dtype = if self.x_signed { INT8 } else { UINT8 };
         let w_dtype = if self.w_signed { INT8 } else { UINT8 };
-        let x = pseudo(self.c_in * self.h * self.w, 11);
+        let x = pseudo(self.n * self.c_in * self.h * self.w, 11);
         let w = pseudo(self.c_out * self.c_in * self.k * self.k, 5);
         let (x_zp, w_zp) = (if self.x_signed { 0xfb } else { 129 }, 0x07);
         let k = self.k as i64;
@@ -147,7 +159,12 @@ impl Case {
             ..Default::default()
         };
         let executor = Executor::new(&context, graph).expect("executor");
-        let shape = vec![1, self.c_in as i64, self.h as i64, self.w as i64];
+        let shape = vec![
+            self.n as i64,
+            self.c_in as i64,
+            self.h as i64,
+            self.w as i64,
+        ];
         let outputs = executor
             .run(vec![(
                 "x",
@@ -156,7 +173,10 @@ impl Case {
             .expect("run");
         let y = outputs.host("y").expect("y");
         let (ho, wo) = self.out_dims();
-        assert_eq!(y.shape, [1, self.c_out as i64, ho as i64, wo as i64]);
+        assert_eq!(
+            y.shape,
+            [self.n as i64, self.c_out as i64, ho as i64, wo as i64]
+        );
         let got = y.to_i64().expect("i32 output");
         outputs.finish();
         let want = self.expected(&x, x_zp, &w, w_zp);
@@ -186,6 +206,7 @@ fn has(keys: &[String], op: &str) -> bool {
 fn hwc_im2col_gives_the_exact_sums_of_a_padded_3x3() {
     // SAM 3's pixel decoder convolution, fewer channels and a smaller image
     let keys = Case {
+        n: 1,
         c_in: 64,
         c_out: 32,
         h: 20,
@@ -208,6 +229,7 @@ fn hwc_im2col_gives_the_exact_sums_of_a_padded_3x3() {
 #[test]
 fn hwc_im2col_with_signed_operands_stride_dilation_and_uneven_pads() {
     let keys = Case {
+        n: 1,
         c_in: 32,
         c_out: 48,
         h: 18,
@@ -228,6 +250,7 @@ fn hwc_im2col_with_signed_operands_stride_dilation_and_uneven_pads() {
 #[test]
 fn a_plane_off_word_boundaries_keeps_the_chw_im2col() {
     let keys = Case {
+        n: 1,
         c_in: 32,
         c_out: 16,
         h: 15,
@@ -244,4 +267,44 @@ fn a_plane_off_word_boundaries_keeps_the_chw_im2col() {
         assert!(has(&keys, "ConvInteger_im2col"), "{keys:?}");
         assert!(!has(&keys, "ConvInteger_im2col_hwc"), "{keys:?}");
     }
+}
+
+#[test]
+fn a_batch_runs_the_cooperative_path_one_image_at_a_time() {
+    // SAM 3's detector runs several prompts as one batch
+    let keys = Case {
+        n: 3,
+        c_in: 64,
+        c_out: 32,
+        h: 20,
+        w: 20,
+        k: 3,
+        stride: 1,
+        dilation: 1,
+        pads: [1, 1, 1, 1],
+        x_signed: false,
+        w_signed: false,
+    }
+    .check();
+    if !keys.is_empty() {
+        assert!(has(&keys, "ConvInteger_im2col_hwc"), "{keys:?}");
+    }
+}
+
+#[test]
+fn a_batch_of_pointwise_convolutions_gives_the_exact_sums() {
+    Case {
+        n: 3,
+        c_in: 32,
+        c_out: 24,
+        h: 9,
+        w: 7,
+        k: 1,
+        stride: 1,
+        dilation: 1,
+        pads: [0, 0, 0, 0],
+        x_signed: true,
+        w_signed: false,
+    }
+    .check();
 }
